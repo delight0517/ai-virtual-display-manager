@@ -124,12 +124,17 @@ fn send_request(
     let resp_ms = response_timeout_ms(command, &arguments);
 
     let request_id = random_uuid_v4();
+    let issued_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
     let mut req_obj = BTreeMap::new();
     req_obj.insert("protocol_version".to_string(), JsonValue::Int(1));
     req_obj.insert(
         "request_id".to_string(),
         JsonValue::String(request_id.clone()),
     );
+    req_obj.insert("issued_at_ms".to_string(), JsonValue::Int(issued_at_ms));
     req_obj.insert(
         "command".to_string(),
         JsonValue::String(command.to_string()),
