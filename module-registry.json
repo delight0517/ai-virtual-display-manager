@@ -106,6 +106,6 @@
   "labBackend": {
     "schemaVersion": 1,
     "path": "core/lab_session_backend.py",
-    "sha256": "e66f6ddb14bdbd7a350acdcc84e4a7c16ea655cdb156b979abea8496ff34c490"
+    "sha256": "87a3e71def8ae1541f93c70c7c4fccde2c7588f04a64a44f78b8433b80db8e08"
   }
 }

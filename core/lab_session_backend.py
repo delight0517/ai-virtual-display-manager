@@ -647,8 +647,20 @@ class LabPrivateDesktopSession:
             if not clean_profile and src_pref and Path(src_pref).is_file():
                 shutil.copy2(src_pref, cfg_dir / "userpref.blend")
             env["BLENDER_USER_CONFIG"] = str(cfg_dir)
-            args.extend(["--window-geometry", "0", "0", str(width), str(height)])
             if clean_profile:
+                empty_scripts = self.profile_dir / "empty_scripts"
+                empty_data = self.profile_dir / "empty_datafiles"
+                empty_scripts.mkdir(parents=True, exist_ok=True)
+                empty_data.mkdir(parents=True, exist_ok=True)
+                env["BLENDER_USER_SCRIPTS"] = str(empty_scripts)
+                env["BLENDER_USER_DATAFILES"] = str(empty_data)
+            wintab_isolated = self._ensure_blender_no_wintab_userpref(
+                executable=executable,
+                cfg_dir=cfg_dir,
+                clean_profile=clean_profile,
+            )
+            args.extend(["--window-geometry", "0", "0", str(width), str(height)])
+            if clean_profile and not wintab_isolated:
                 args.append("--factory-startup")
             if "gpu_backend" in self.launch_options:
                 args.extend(["--gpu-backend", self.launch_options["gpu_backend"]])
@@ -686,6 +698,56 @@ class LabPrivateDesktopSession:
             return executable, args, env
 
         raise RuntimeError("LAB_TARGET_KIND_UNSUPPORTED")
+
+    def _ensure_blender_no_wintab_userpref(
+        self,
+        *,
+        executable: str,
+        cfg_dir: Path,
+        clean_profile: bool,
+    ) -> bool:
+        """Prevent isolated Blender from loading Wintab32.dll / Wacom_Tablet.dll.
+
+        Setting ``preferences.inputs.tablet_api = 'WINDOWS_INK'`` inside the
+        isolated ``userpref.blend`` keeps host Wacom WinTab/Photoshop pressure
+        untouched when Blender launches on a private WinSta0 desktop.
+        """
+        userpref = cfg_dir / "userpref.blend"
+        cache_file = self.profile_dir.parent / f"_clean_no_wintab_{self.target_id}.blend"
+        if clean_profile and cache_file.is_file():
+            try:
+                shutil.copy2(cache_file, userpref)
+                return True
+            except OSError:
+                pass
+        env = os.environ.copy()
+        env["BLENDER_USER_CONFIG"] = str(cfg_dir)
+        cmd = [executable, "-b"]
+        if clean_profile:
+            cmd.append("--factory-startup")
+        cmd.extend([
+            "--python-expr",
+            "import bpy; bpy.context.preferences.inputs.tablet_api='WINDOWS_INK'; bpy.ops.wm.save_userpref()",
+        ])
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            if proc.returncode == 0 and userpref.is_file():
+                if clean_profile:
+                    try:
+                        shutil.copy2(userpref, cache_file)
+                    except OSError:
+                        pass
+                return True
+        except Exception:
+            pass
+        return False
 
     def _run_input_worker(self, spec: dict, *, timeout_seconds: int = 15) -> dict:
         root = _vdm_root()
