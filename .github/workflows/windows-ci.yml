@@ -32,3 +32,13 @@ jobs:
 
       - name: Build operator CLI
         run: python -m PyInstaller --noconfirm --clean --distpath dist-ci --workpath build-cli-ci "packaging/vdmctl.spec"
+
+      - name: Build native Rust CLI and input worker
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Bundle native Rust binaries
+        shell: pwsh
+        run: |
+          Copy-Item "rust/target/release/vdmctl.exe" "dist-ci/vdmctl.exe" -Force
+          Copy-Item "rust/target/release/vdmctl.exe" "dist-ci/AI Virtual Display Manager/vdmctl.exe" -Force
+          Copy-Item "rust/target/release/lab_input_worker.exe" "dist-ci/AI Virtual Display Manager/lab_input_worker.exe" -Force

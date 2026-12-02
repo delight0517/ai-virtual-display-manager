@@ -1,0 +1,20 @@
+[package]
+name = "vdm-native"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Native Rust CLI (vdmctl) and WinSta0 private-desktop input worker for AI Virtual Display Manager"
+
+[[bin]]
+name = "vdmctl"
+path = "src/bin/vdmctl.rs"
+
+[[bin]]
+name = "lab_input_worker"
+path = "src/bin/lab_input_worker.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -688,11 +688,23 @@ class LabPrivateDesktopSession:
         raise RuntimeError("LAB_TARGET_KIND_UNSUPPORTED")
 
     def _run_input_worker(self, spec: dict, *, timeout_seconds: int = 15) -> dict:
-        py_exe = _resolve_python_executable()
-        worker_script = _vdm_root() / "core" / "lab_input_worker.py"
-        if not py_exe or not worker_script.is_file():
-            from core.lab_input_worker import execute_spec
-            return execute_spec(spec)
+        root = _vdm_root()
+        worker_exe = None
+        for cand in (root / "lab_input_worker.exe", root / "tools" / "lab_input_worker.exe"):
+            if cand.is_file():
+                worker_exe = str(cand)
+                break
+        if worker_exe:
+            launch_exe = worker_exe
+            launch_argv = [worker_exe]
+        else:
+            py_exe = _resolve_python_executable()
+            worker_script = root / "core" / "lab_input_worker.py"
+            if not py_exe or not worker_script.is_file():
+                from core.lab_input_worker import execute_spec
+                return execute_spec(spec)
+            launch_exe = py_exe
+            launch_argv = [py_exe, str(worker_script)]
 
         spec_fd, spec_name = tempfile.mkstemp(prefix="AIVDM_LAB_SPEC_", suffix=".json", dir=str(self.profile_dir))
         rep_fd, rep_name = tempfile.mkstemp(prefix="AIVDM_LAB_REP_", suffix=".json", dir=str(self.profile_dir))
@@ -707,10 +719,10 @@ class LabPrivateDesktopSession:
             startup.cb = ctypes.sizeof(startup)
             startup.lpDesktop = f"WinSta0\\{self.desktop_name}"
             cmd = ctypes.create_unicode_buffer(
-                subprocess.list2cmdline([py_exe, str(worker_script), str(spec_file), str(rep_file)])
+                subprocess.list2cmdline(launch_argv + [str(spec_file), str(rep_file)])
             )
             if not k.CreateProcessW(
-                py_exe,
+                launch_exe,
                 cmd,
                 None,
                 None,

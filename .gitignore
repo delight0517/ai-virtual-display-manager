@@ -14,3 +14,5 @@ build-cli-ci/
 dist-ci/
 build-cli/
 dist-cli/
+rust/target/
+*.pdb
