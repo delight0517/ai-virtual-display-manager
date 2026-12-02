@@ -414,7 +414,7 @@ fn main() {
                 i += 1;
             }
             if all {
-                cmd_args.insert("all".to_string(), JsonValue::Bool(true));
+                cmd_args.insert("limit".to_string(), JsonValue::Int(5000));
             } else {
                 cmd_args.insert("limit".to_string(), JsonValue::Int(limit.max(1)));
             }
@@ -449,7 +449,7 @@ fn main() {
                 "preview" => {
                     command = "outputs.preview".to_string();
                     let mut count: Option<i64> = None;
-                    let mut profile = "balanced".to_string();
+                    let mut profile = "high".to_string();
                     let mut i = 2;
                     while i < args.len() {
                         match args[i].as_str() {
@@ -538,24 +538,26 @@ fn main() {
             match args[1].as_str() {
                 "status" => {
                     command = "task.status".to_string();
-                    let mut owner = String::new();
+                    let mut owner: Option<String> = None;
                     let mut i = 2;
                     while i < args.len() {
                         match args[i].as_str() {
-                            "--owner" => owner = take_val(&args, &mut i, "--owner"),
+                            "--owner" => owner = Some(take_val(&args, &mut i, "--owner")),
                             other => fail_cli("INVALID_ARGS", &format!("Unknown argument: {other}")),
                         }
                         i += 1;
                     }
-                    cmd_args.insert("owner_tag".to_string(), JsonValue::String(owner));
+                    if let Some(o) = owner {
+                        cmd_args.insert("owner_id".to_string(), JsonValue::String(o));
+                    }
                 }
                 "start" => {
                     command = "task.start".to_string();
                     let mut target = "only_chat_qa".to_string();
-                    let mut owner = String::new();
+                    let mut owner: Option<String> = None;
                     let mut outputs: i64 = 0;
                     let mut profile = "private".to_string();
-                    let mut launch_opts = JsonValue::Object(BTreeMap::new());
+                    let mut launch_opts: Option<JsonValue> = None;
                     let mut confirm = false;
                     let mut i = 2;
                     while i < args.len() {
@@ -569,7 +571,7 @@ fn main() {
                                     );
                                 }
                             }
-                            "--owner" => owner = take_val(&args, &mut i, "--owner"),
+                            "--owner" => owner = Some(take_val(&args, &mut i, "--owner")),
                             "--outputs" => {
                                 let s = take_val(&args, &mut i, "--outputs");
                                 outputs = s.parse::<i64>().unwrap_or_else(|_| {
@@ -579,33 +581,42 @@ fn main() {
                             "--profile" => profile = take_val(&args, &mut i, "--profile"),
                             "--launch-options-json" => {
                                 let raw = take_val(&args, &mut i, "--launch-options-json");
-                                launch_opts = parse_json_obj_arg(&raw, "--launch-options-json");
+                                launch_opts = Some(parse_json_obj_arg(&raw, "--launch-options-json"));
                             }
                             "--confirm" => confirm = true,
                             other => fail_cli("INVALID_ARGS", &format!("Unknown argument: {other}")),
                         }
                         i += 1;
                     }
-                    cmd_args.insert("target_app_id".to_string(), JsonValue::String(target));
-                    cmd_args.insert("owner_tag".to_string(), JsonValue::String(owner));
+                    if !confirm {
+                        fail_cli("INVALID_ARGS", "--confirm is required");
+                    }
+                    cmd_args.insert("confirmed".to_string(), JsonValue::Bool(confirm));
                     cmd_args.insert("output_count".to_string(), JsonValue::Int(outputs));
                     cmd_args.insert("profile".to_string(), JsonValue::String(profile));
-                    cmd_args.insert("launch_options".to_string(), launch_opts);
-                    cmd_args.insert("confirm".to_string(), JsonValue::Bool(confirm));
+                    if target != "only_chat_qa" {
+                        cmd_args.insert("target_app_id".to_string(), JsonValue::String(target));
+                    }
+                    if let Some(lo) = launch_opts {
+                        cmd_args.insert("launch_options".to_string(), lo);
+                    }
+                    if let Some(o) = owner {
+                        cmd_args.insert("owner_id".to_string(), JsonValue::String(o));
+                    }
                 }
                 "observe" => {
                     command = "task.observe".to_string();
                     let mut session = None;
-                    let mut owner = String::new();
-                    let mut options = JsonValue::Object(BTreeMap::new());
+                    let mut owner: Option<String> = None;
+                    let mut options: Option<JsonValue> = None;
                     let mut i = 2;
                     while i < args.len() {
                         match args[i].as_str() {
                             "--session" => session = Some(take_val(&args, &mut i, "--session")),
-                            "--owner" => owner = take_val(&args, &mut i, "--owner"),
+                            "--owner" => owner = Some(take_val(&args, &mut i, "--owner")),
                             "--options-json" => {
                                 let raw = take_val(&args, &mut i, "--options-json");
-                                options = parse_json_obj_arg(&raw, "--options-json");
+                                options = Some(parse_json_obj_arg(&raw, "--options-json"));
                             }
                             other => fail_cli("INVALID_ARGS", &format!("Unknown argument: {other}")),
                         }
@@ -617,25 +628,29 @@ fn main() {
                             fail_cli("INVALID_ARGS", "--session is required")
                         })),
                     );
-                    cmd_args.insert("owner_tag".to_string(), JsonValue::String(owner));
-                    cmd_args.insert("options".to_string(), options);
+                    if let Some(opt) = options {
+                        cmd_args.insert("options".to_string(), opt);
+                    }
+                    if let Some(o) = owner {
+                        cmd_args.insert("owner_id".to_string(), JsonValue::String(o));
+                    }
                 }
                 "act" => {
                     command = "task.act".to_string();
                     let mut session = None;
                     let mut action = None;
-                    let mut owner = String::new();
-                    let mut params = JsonValue::Object(BTreeMap::new());
+                    let mut owner: Option<String> = None;
+                    let mut params: Option<JsonValue> = None;
                     let mut params_stdin = false;
                     let mut i = 2;
                     while i < args.len() {
                         match args[i].as_str() {
                             "--session" => session = Some(take_val(&args, &mut i, "--session")),
                             "--action" => action = Some(take_val(&args, &mut i, "--action")),
-                            "--owner" => owner = take_val(&args, &mut i, "--owner"),
+                            "--owner" => owner = Some(take_val(&args, &mut i, "--owner")),
                             "--params-json" => {
                                 let raw = take_val(&args, &mut i, "--params-json");
-                                params = parse_json_obj_arg(&raw, "--params-json");
+                                params = Some(parse_json_obj_arg(&raw, "--params-json"));
                             }
                             "--params-stdin" => params_stdin = true,
                             other => fail_cli("INVALID_ARGS", &format!("Unknown argument: {other}")),
@@ -648,7 +663,7 @@ fn main() {
                             fail_cli("STDIN_ERROR", &format!("Failed reading stdin: {e}"))
                         });
                         if !buf.trim().is_empty() {
-                            params = parse_json_obj_arg(buf.trim(), "stdin params");
+                            params = Some(parse_json_obj_arg(buf.trim(), "stdin params"));
                         }
                     }
                     cmd_args.insert(
@@ -663,18 +678,22 @@ fn main() {
                             fail_cli("INVALID_ARGS", "--action is required")
                         })),
                     );
-                    cmd_args.insert("owner_tag".to_string(), JsonValue::String(owner));
-                    cmd_args.insert("params".to_string(), params);
+                    if let Some(p) = params {
+                        cmd_args.insert("params".to_string(), p);
+                    }
+                    if let Some(o) = owner {
+                        cmd_args.insert("owner_id".to_string(), JsonValue::String(o));
+                    }
                 }
                 "stop" => {
                     command = "task.stop".to_string();
                     let mut session = None;
-                    let mut owner = String::new();
+                    let mut owner: Option<String> = None;
                     let mut i = 2;
                     while i < args.len() {
                         match args[i].as_str() {
                             "--session" => session = Some(take_val(&args, &mut i, "--session")),
-                            "--owner" => owner = take_val(&args, &mut i, "--owner"),
+                            "--owner" => owner = Some(take_val(&args, &mut i, "--owner")),
                             other => fail_cli("INVALID_ARGS", &format!("Unknown argument: {other}")),
                         }
                         i += 1;
@@ -685,7 +704,9 @@ fn main() {
                             fail_cli("INVALID_ARGS", "--session is required")
                         })),
                     );
-                    cmd_args.insert("owner_tag".to_string(), JsonValue::String(owner));
+                    if let Some(o) = owner {
+                        cmd_args.insert("owner_id".to_string(), JsonValue::String(o));
+                    }
                 }
                 other => fail_cli("INVALID_ARGS", &format!("Unknown task subcommand: {other}")),
             }
