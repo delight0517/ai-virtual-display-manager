@@ -713,7 +713,9 @@ class LabPrivateDesktopSession:
         untouched when Blender launches on a private WinSta0 desktop.
         """
         userpref = cfg_dir / "userpref.blend"
-        cache_file = self.profile_dir.parent / f"_clean_no_wintab_{self.target_id}.blend"
+        target_key = getattr(self.target_spec, "target_app_id", None) or Path(executable).parent.name
+        safe_key = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(target_key))
+        cache_file = self.profile_dir.parent / f"_clean_no_wintab_{safe_key}.blend"
         if clean_profile and cache_file.is_file():
             try:
                 shutil.copy2(cache_file, userpref)
