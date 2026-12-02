@@ -1,8 +1,10 @@
 """Fail-closed task-scoped runtime contract; no target backend is enabled by default."""
 from __future__ import annotations
 
-import math
 import hashlib
+import inspect
+import json
+import math
 import os
 import re
 import threading
@@ -20,7 +22,8 @@ from modules.virtual_output_pool.module import MAX_OUTPUTS, PROFILES
 
 API_VERSION = 1
 MODULE_ID = "task_session_runtime"
-VERSION = "0.1.22"
+VERSION = "0.1.25"
+MAX_OWNER_SESSIONS = 32
 ACTIONS = ("status", "start", "observe", "act", "interrupt", "heartbeat", "cancel", "stop")
 CONCURRENT_ACTIONS = ("status", "interrupt", "cancel", "stop")
 PROTOCOL_VERSION = 2
@@ -45,9 +48,9 @@ def _valid_window_class_pattern(value: str) -> bool:
         return False
     prefix = value[:-1]
     return (len(prefix) >= 12 and prefix.isascii()
-            and all(char.isalnum() or char in "._-" for char in prefix))
-APP_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
-ACTION_ID_RE = APP_ID_RE
+            and all(char.isalnum() or char in "._-[]" for char in prefix))
+APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,63}$")
+ACTION_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
 INTERRUPT_REASONS = frozenset({"host_input_desktop_changed", "host_input_desktop_unknown",
     "target_lost", "capture_failed", "policy_prompt_required", "host_disconnected"})
 
@@ -64,7 +67,7 @@ class TargetActionDescriptor:
     def __post_init__(self):
         if not isinstance(self.action_id, str) or not ACTION_ID_RE.fullmatch(self.action_id):
             raise ValueError("Invalid target action identifier")
-        if self.control_type not in {"Button", "MenuItem", "TabItem", "CheckBox", "RadioButton"}:
+        if self.control_type not in {"Button", "MenuItem", "TabItem", "CheckBox", "RadioButton", "Window", "Edit"}:
             raise ValueError("Unsupported semantic control type")
         for field_name in ("control_name", "postcondition_name", "postcondition_value"):
             value = getattr(self, field_name)
@@ -488,14 +491,70 @@ class TaskSessionRuntime:
         "cancel": {"protocol_version", "request_id", "action", "session_id"},
         "stop": {"protocol_version", "request_id", "action", "session_id"},
     }
+    _OPTIONAL_FIELDS = {
+        "start": frozenset({"launch_options"}),
+        "observe": frozenset({"options"}),
+        "act": frozenset({"params"}),
+    }
+
+    @classmethod
+    def _valid_action_fields(cls, action: Any, payload: dict[str, Any]) -> bool:
+        if not isinstance(action, str) or action not in cls._FIELDS:
+            return False
+        required = cls._FIELDS[action]
+        optional = cls._OPTIONAL_FIELDS.get(action, frozenset())
+        keys = set(payload.keys())
+        if not required.issubset(keys) or not keys.issubset(required | optional):
+            return False
+        for key in optional & keys:
+            if not isinstance(payload.get(key), dict):
+                return False
+        return True
+
+    @staticmethod
+    def _call_backend(fn, *args, optional_kwargs: dict[str, Any] | None = None, **fixed_kwargs):
+        call_kwargs = dict(fixed_kwargs)
+        if optional_kwargs:
+            non_null = {k: v for k, v in optional_kwargs.items() if v is not None}
+            if non_null:
+                try:
+                    params = inspect.signature(fn).parameters.values()
+                    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+                    param_names = {p.name for p in params}
+                except (TypeError, ValueError):
+                    accepts_var_kw = False
+                    param_names = set()
+                for key, value in non_null.items():
+                    if accepts_var_kw or key in param_names:
+                        call_kwargs[key] = value
+        return fn(*args, **call_kwargs)
+
+    def _timeout_for(self, target_app_id: str | None, key: str, default: int | float):
+        fn = getattr(self._backend, "timeouts_for", None)
+        if callable(fn) and isinstance(target_app_id, str):
+            try:
+                info = fn(target_app_id)
+            except Exception:
+                info = None
+            if isinstance(info, dict):
+                value = info.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                    return value
+        return default
 
     def __init__(self, backend=None, target_registry: Mapping[str, TargetSpec] | None = None,
                  output_lease: TaskOutputLeaseCoordinator | None = None,
                  clock=time.monotonic,
-                 watchdog_interval: float = DEFAULT_WATCHDOG_INTERVAL_SECONDS):
+                 watchdog_interval: float = DEFAULT_WATCHDOG_INTERVAL_SECONDS,
+                 catalog_link=None, catalog_runtime_types=None,
+                 lab_backend_module=None):
         self._backend = backend
+        self._bbs_catalog_link = catalog_link
+        self._bbs_catalog_runtime_types = catalog_runtime_types
+        self._lab_backend_module = lab_backend_module
         self._owner_runtimes = {}
         self._owner_saved_states = {}
+        self._owner_last_used: dict[str, float] = {}
         self._owners_disposing = False
         self._output_lease = output_lease
         self._targets = self._validate_registry(target_registry or {})
@@ -572,6 +631,41 @@ class TaskSessionRuntime:
         if backend is None or not callable(getattr(backend, "start", None)):
             raise TypeError("A task-session backend is required")
         targets = self._validate_registry(target_registry)
+        if "only_chat_qa" not in targets and self._bbs_catalog_link is not None:
+            try:
+                bbs_targets = self._validate_registry(self._bbs_catalog_link.build_targets(
+                    self._bbs_catalog_runtime_types))
+                targets.update(bbs_targets)
+                if targets and target_registry_error in {
+                        None, "ONLY_CHAT_TARGET_UNAVAILABLE", "TARGET_ALLOWLIST_EMPTY"}:
+                    target_registry_error = None
+            except Exception as error:
+                code = str(error)
+                target_registry_error = code if code.startswith("BBS_") and len(code) <= 128 else "BBS_CATALOG_UNAVAILABLE"
+        if self._lab_backend_module is not None:
+            try:
+                import sys as _sys
+                runtime_types = self._bbs_catalog_runtime_types or _sys.modules[__name__]
+                lab_targets = self._validate_registry(
+                    self._lab_backend_module.build_lab_targets(runtime_types))
+                added_lab = {}
+                for app_id, spec in lab_targets.items():
+                    if app_id not in targets:
+                        targets[app_id] = spec
+                        added_lab[app_id] = spec
+                if added_lab:
+                    backend = self._lab_backend_module.wrap_backend(backend, added_lab, runtime_types)
+                    if targets and target_registry_error in {
+                            "ONLY_CHAT_TARGET_UNAVAILABLE", "TARGET_ALLOWLIST_EMPTY"}:
+                        target_registry_error = None
+            except Exception as error:
+                if not targets and target_registry_error in {
+                        None, "ONLY_CHAT_TARGET_UNAVAILABLE", "TARGET_ALLOWLIST_EMPTY"}:
+                    code = str(error)
+                    target_registry_error = (
+                        code if code.startswith("LAB_") and len(code) <= 128
+                        else "LAB_BACKEND_UNAVAILABLE"
+                    )
         with self._lock:
             if not self._initialized:
                 raise RuntimeError("Task session runtime must be initialized before configuration")
@@ -602,9 +696,14 @@ class TaskSessionRuntime:
                 now = self._clock()
                 with self._lock:
                     session = self._active
+                    idle_timeout = (
+                        self._timeout_for(
+                            session.target.app_id, "idle_timeout_seconds", IDLE_TIMEOUT_SECONDS)
+                        if session is not None else IDLE_TIMEOUT_SECONDS
+                    )
                     if (session is None or session.handle is None
                             or session.cancel_requested
-                            or now - session.last_activity <= IDLE_TIMEOUT_SECONDS):
+                            or now - session.last_activity <= idle_timeout):
                         continue
                     session.cancel_requested = True
                     session.state = "stopping"
@@ -635,7 +734,7 @@ class TaskSessionRuntime:
         if not isinstance(state, dict) or state.get("state") != "idle":
             raise RuntimeError("Active task sessions cannot be restored across module reload")
         owners = state.get("owner_states", {})
-        if not isinstance(owners, dict) or len(owners) > 8:
+        if not isinstance(owners, dict) or len(owners) > MAX_OWNER_SESSIONS:
             raise ValueError("Invalid owner snapshots")
         for owner, snapshot in owners.items():
             if (not isinstance(owner, str) or not 1 <= len(owner) <= 128
@@ -676,6 +775,7 @@ class TaskSessionRuntime:
                     "target_app_id": target.app_id,
                     **({"isolation_mode": target.isolation_mode}
                        if target.isolation_mode == "private_desktop" else {}),
+                    "action_ids": sorted(target.action_ids),
                     "minimum_output_count": target.minimum_output_count,
                     "maximum_output_count": target.maximum_output_count,
                     "output_profiles": sorted(target.output_profiles),
@@ -710,7 +810,7 @@ class TaskSessionRuntime:
                     "session_state": (active.state if active else
                                       active_owner["session_state"] if active_owner else "stopped"),
                     "owner_sessions": owner_states,
-                    "owner_capacity": 8,
+                    "owner_capacity": MAX_OWNER_SESSIONS,
                     "consumer_connected": False,
                     "output_lease_bound": output_lease_bound,
                     "output_lease_required": output_lease_required,
@@ -736,8 +836,7 @@ class TaskSessionRuntime:
         request_id = request.get("request_id")
         if (type(request.get("protocol_version")) is not int
                 or request.get("protocol_version") != PROTOCOL_VERSION
-                or not isinstance(action, str) or action not in self._FIELDS
-                or set(request) != self._FIELDS[action]
+                or not self._valid_action_fields(action, request)
                 or not isinstance(request_id, str) or not UUID_RE.fullmatch(request_id)):
             return self._reply(request, "failed", "REQUEST_INVALID")
         with self._lock:
@@ -886,9 +985,21 @@ class TaskSessionRuntime:
                      "output_request": output_request.as_dict(),
                      "output_endpoint_keys": list(session.output_endpoint_keys)})
             try:
-                handle = self._backend.start(target, session.session_id,
-                                             output_request=output_request,
-                                             timeout_seconds=BACKEND_TIMEOUT_SECONDS)
+                start_timeout = self._timeout_for(
+                    target.app_id, "startup_timeout_seconds", BACKEND_TIMEOUT_SECONDS)
+                launch_options = request.get("launch_options")
+                if isinstance(launch_options, dict):
+                    custom_to = launch_options.get("startup_timeout_seconds")
+                    if isinstance(custom_to, int) and not isinstance(custom_to, bool) and 10 <= custom_to <= 120:
+                        start_timeout = max(start_timeout, custom_to)
+                handle = self._call_backend(
+                    self._backend.start,
+                    target,
+                    session.session_id,
+                    optional_kwargs={"launch_options": launch_options},
+                    output_request=output_request,
+                    timeout_seconds=start_timeout,
+                )
             except BackendStartError as exc:
                 cleanup = exc.cleanup_receipt
                 safely_absent = ((exc.target_created is False and exc.handle is None)
@@ -1004,8 +1115,14 @@ class TaskSessionRuntime:
                                    else "CLEANUP_UNVERIFIED", session.session_id,
                                    {"stop_receipt": receipt.__dict__ if receipt else None})
             try:
-                observation = self._backend.observe(session.handle,
-                    timeout_seconds=BACKEND_TIMEOUT_SECONDS)
+                observe_timeout = self._timeout_for(
+                    session.target.app_id, "action_timeout_seconds", BACKEND_TIMEOUT_SECONDS)
+                observation = self._call_backend(
+                    self._backend.observe,
+                    session.handle,
+                    optional_kwargs={"options": request.get("options")},
+                    timeout_seconds=observe_timeout,
+                )
                 if (not isinstance(observation, Observation)
                         or not isinstance(observation.accessibility, dict)):
                     raise ValueError("observation shape invalid")
@@ -1074,8 +1191,20 @@ class TaskSessionRuntime:
                                    else "CLEANUP_UNVERIFIED", session.session_id,
                                    {"stop_receipt": receipt.__dict__ if receipt else None})
             try:
-                result = self._backend.act(session.handle, action_id,
-                    timeout_seconds=BACKEND_TIMEOUT_SECONDS)
+                act_timeout = self._timeout_for(
+                    session.target.app_id, "action_timeout_seconds", BACKEND_TIMEOUT_SECONDS)
+                params = request.get("params")
+                if isinstance(params, dict):
+                    custom_to = params.get("timeout_seconds")
+                    if isinstance(custom_to, (int, float)) and not isinstance(custom_to, bool) and 1 <= custom_to <= 120:
+                        act_timeout = max(act_timeout, custom_to)
+                result = self._call_backend(
+                    self._backend.act,
+                    session.handle,
+                    action_id,
+                    optional_kwargs={"params": params},
+                    timeout_seconds=act_timeout,
+                )
                 if not isinstance(result, dict):
                     raise ValueError("action result must be an object")
             except Exception as exc:
@@ -1136,7 +1265,9 @@ class TaskSessionRuntime:
                 if session.cancel_requested:
                     return self._reply(request, "stopping", "SESSION_STOPPING", session.session_id)
                 now = self._clock()
-                if now - session.last_activity > IDLE_TIMEOUT_SECONDS:
+                idle_timeout = self._timeout_for(
+                    session.target.app_id, "idle_timeout_seconds", IDLE_TIMEOUT_SECONDS)
+                if now - session.last_activity > idle_timeout:
                     session.cancel_requested = True
                     session.state = "stopping"
                     expired = True
@@ -1164,8 +1295,10 @@ class TaskSessionRuntime:
                                    and session.error_code == "START_CLEANUP_UNVERIFIED")
                 if cleanup_unknown:
                     return self._reply(request, "failed", "CLEANUP_UNVERIFIED", session_id)
+                was_failed = (session.state == "failed")
                 session.cancel_requested = True
-                session.state = "stopping"
+                if not was_failed:
+                    session.state = "stopping"
         if receipt is not None:
             return self._reply(request, "stopped", None, session_id,
                                {"stop_receipt": receipt.__dict__})
@@ -1182,11 +1315,13 @@ class TaskSessionRuntime:
                     if (session.state == "failed"
                             and session.error_code == "START_CLEANUP_UNVERIFIED"):
                         return self._reply(request, "failed", "CLEANUP_UNVERIFIED", session_id)
-                    if session.output_lease_id is not None:
-                        released = self._release_output_lease(session)
+                    if session.output_lease_id is not None or session.state == "failed":
+                        released = (self._release_output_lease(session)
+                                    if session.output_lease_id is not None else True)
                         receipt = StopReceipt(True, True, True, True, True,
                                               output_lease_released=released)
                         if released:
+                            session.receipt = receipt
                             session.state = "stopped"
                             session.error_code = None
                             self._receipts[session_id] = receipt
@@ -1195,8 +1330,6 @@ class TaskSessionRuntime:
                         return self._reply(request, "stopped" if released else "failed",
                                            None if released else "CLEANUP_UNVERIFIED",
                                            session_id, {"stop_receipt": receipt.__dict__})
-                    if session.state == "failed":
-                        return self._reply(request, "failed", "CLEANUP_UNVERIFIED", session_id)
                     # start() owns the operation lock and will observe the cancel flag
                     # immediately after it has a verified handle.
                     return self._reply(request, "stopping", "CANCEL_REQUESTED", session_id)
@@ -1303,8 +1436,7 @@ class TaskSessionRuntime:
         action = inner.get("action")
         if (type(inner.get("protocol_version")) is not int
                 or inner.get("protocol_version") != PROTOCOL_VERSION
-                or not isinstance(action, str) or action not in self._FIELDS
-                or set(inner) != self._FIELDS[action]
+                or not self._valid_action_fields(action, inner)
                 or not isinstance(inner.get("request_id"), str)
                 or not UUID_RE.fullmatch(inner["request_id"])):
             return self._reply(request, "failed", "REQUEST_INVALID")
@@ -1315,28 +1447,128 @@ class TaskSessionRuntime:
                     or target.isolation_mode != "private_desktop"
                     or not any("{VDM_TASK_PROFILE}" in arg for arg in target.launch.arguments)):
                 return self._reply(request, "failed", "ISOLATED_APP_PROFILE_REQUIRED")
-        with self._lock:
-            if not self._initialized:
-                return self._reply(request, "failed", "RUNTIME_NOT_INITIALIZED")
-            if self._owners_disposing and action == "start":
-                return self._reply(request, "failed", "RUNTIME_STOPPING")
-            child = self._owner_runtimes.get(owner)
-            if child is None:
-                if action not in {"start", "status"}:
-                    return self._reply(request, "failed", "OWNER_SESSION_NOT_FOUND")
-                if len(set(self._owner_runtimes) | set(self._owner_saved_states) | {owner}) > 8:
-                    return self._reply(request, "failed", "OWNER_CAPACITY_REACHED")
-                child = TaskSessionRuntime(
-                    backend=self._backend, target_registry=self._targets,
-                    output_lease=self._output_lease, clock=self._clock,
-                    watchdog_interval=self._watchdog_interval)
-                child.restore(self._owner_saved_states.get(owner))
-                child.init()
-                self._owner_runtimes[owner] = child
+        def _can_evict_idle_child(candidate):
+            if not candidate._operation_lock.acquire(blocking=False):
+                return False
+            try:
+                with candidate._lock:
+                    return candidate._active is None
+            finally:
+                candidate._operation_lock.release()
+
+        while True:
+            to_dispose = None
+            with self._lock:
+                if not self._initialized:
+                    return self._reply(request, "failed", "RUNTIME_NOT_INITIALIZED")
+                if self._owners_disposing and action == "start":
+                    return self._reply(request, "failed", "RUNTIME_STOPPING")
+                child = self._owner_runtimes.get(owner)
+                if child is None:
+                    if action not in {"start", "status"}:
+                        return self._reply(request, "failed", "OWNER_SESSION_NOT_FOUND")
+                    total_slots = len(set(self._owner_runtimes) | set(self._owner_saved_states) | {owner})
+                    if total_slots > MAX_OWNER_SESSIONS:
+                        saved_only = [
+                            k for k in self._owner_saved_states
+                            if k not in self._owner_runtimes and k != owner
+                        ]
+                        if saved_only:
+                            victim = min(saved_only, key=lambda k: (self._owner_last_used.get(k, 0.0), k))
+                            self._owner_saved_states.pop(victim, None)
+                            self._owner_last_used.pop(victim, None)
+                            continue
+                        idle_keys = [
+                            k for k, c in self._owner_runtimes.items()
+                            if k != owner and _can_evict_idle_child(c)
+                        ]
+                        if not idle_keys:
+                            return self._reply(request, "failed", "OWNER_CAPACITY_REACHED")
+                        victim = min(idle_keys, key=lambda k: (self._owner_last_used.get(k, 0.0), k))
+                        to_dispose = self._owner_runtimes.pop(victim)
+                        self._owner_saved_states.pop(victim, None)
+                        self._owner_last_used.pop(victim, None)
+                if to_dispose is None:
+                    if child is None:
+                        child = TaskSessionRuntime(
+                            backend=self._backend, target_registry=self._targets,
+                            output_lease=self._output_lease, clock=self._clock,
+                            watchdog_interval=self._watchdog_interval)
+                        child.restore(self._owner_saved_states.get(owner))
+                        child.init()
+                        self._owner_runtimes[owner] = child
+                    self._owner_last_used[owner] = self._clock()
+                    break
+            if to_dispose is not None:
+                try:
+                    to_dispose.dispose()
+                except Exception:
+                    pass
         result = child.handle_request(inner)
         return dict(result, owner_id=owner)
 
 
 def create():
-    return TaskSessionRuntime()
+    import sys
+    return TaskSessionRuntime(catalog_link=_configured_bbs_catalog_link(),
+                              catalog_runtime_types=sys.modules[__name__],
+                              lab_backend_module=_configured_lab_backend())
 
+
+def _configured_lab_backend():
+    """Load only the registry-pinned lab backend module; fail closed on integrity mismatch."""
+    import importlib.util
+    import sys
+    root = Path(__file__).resolve().parents[2]
+    manifest = json.loads((root / "module-registry.json").read_text(encoding="utf-8"))
+    lab_entry = manifest.get("labBackend")
+    if not lab_entry:
+        return None
+    if (not isinstance(lab_entry, dict)
+            or lab_entry.get("schemaVersion") != 1
+            or lab_entry.get("path") != "core/lab_session_backend.py"
+            or not isinstance(lab_entry.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", lab_entry["sha256"])):
+        raise RuntimeError("LAB_BACKEND_MANIFEST_INVALID")
+    provider = root / "core/lab_session_backend.py"
+    if not provider.is_file():
+        raise RuntimeError("LAB_BACKEND_MISSING")
+    digest = hashlib.sha256(provider.read_bytes()).hexdigest()
+    if digest != lab_entry["sha256"]:
+        raise RuntimeError("LAB_BACKEND_INTEGRITY")
+    name = "_aivdm_lab_backend_" + digest[:16]
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, provider)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
+
+
+def _configured_bbs_catalog_link():
+    """Load only the reviewed external adapter; frozen host imports stay intact."""
+    import importlib.util
+    import sys
+    root = Path(__file__).resolve().parents[2]
+    manifest = json.loads((root / "module-registry.json").read_text(encoding="utf-8"))
+    if "bbsCatalog" not in manifest:
+        return None
+    provider = root / "core/bbs_catalog_provider.py"
+    digest = hashlib.sha256(provider.read_bytes()).hexdigest()
+    if digest != "29bed3c7e10cc83130c4cf1fab236903e8a0479d2ec8983f5aece64a69b447ac":
+        raise RuntimeError("BBS_CATALOG_PROVIDER_INTEGRITY")
+    name = "_aivdm_bbs_catalog_" + digest[:16]
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, provider)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name].get_link(root)

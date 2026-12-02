@@ -12,6 +12,13 @@ datas = [
 for path in sorted((root / "modules").rglob("*")):
     if path.is_file() and "__pycache__" not in path.parts and path.suffix not in {".pyc", ".pyo"}:
         datas.append((str(path), str(path.parent.relative_to(root))))
+for rel in ("core/lab_session_backend.py", "core/lab_input_worker.py"):
+    p = root / rel
+    if p.is_file():
+        datas.append((str(p), str(p.parent.relative_to(root))))
+for path in sorted((root / "core" / "lab_bridges").rglob("*")):
+    if path.is_file() and "__pycache__" not in path.parts and path.suffix not in {".pyc", ".pyo"}:
+        datas.append((str(path), str(path.parent.relative_to(root))))
 uia_datas, uia_binaries, uia_hiddenimports = [], [], []
 for package in ("pywinauto", "comtypes"):
     package_datas, package_binaries, package_hiddenimports = collect_all(package)
@@ -28,7 +35,8 @@ a = Analysis(
     # imports that static Analysis cannot discover from those modules.
     hiddenimports=["ctypes.wintypes", "core.vdd_pipe", "uuid",
                    "core.png_capture", "core.win32_dpi", "core.runtime_packet",
-                   "core.mtt_status_cache",
+                   "core.mtt_status_cache", "core.lab_session_backend",
+                   "core.lab_input_worker",
                    "modules.private_desktop.session",
                    *uia_hiddenimports],
     hookspath=[],

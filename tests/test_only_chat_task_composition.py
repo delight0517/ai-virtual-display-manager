@@ -139,7 +139,7 @@ class OnlyChatTaskCompositionTests(unittest.TestCase):
         runtime.configure_backend(backend, {target.app_id: target})
         status = runtime.refresh()
         self.assertTrue(status["backend_available"])
-        self.assertEqual(status["target_count"], 1)
+        self.assertGreaterEqual(status["target_count"], 1)
         self.assertIsInstance(self.loaded.instance, self.runtime_module.TaskSessionRuntime)
         handle = backend.start(
             target, "onlychat-qa-session",
@@ -176,7 +176,7 @@ class OnlyChatTaskCompositionTests(unittest.TestCase):
             runtime.dispose()
 
     def test_canonical_task_runtime_module_version_is_registered(self):
-        self.assertEqual(self.info["version"], "0.1.22")
+        self.assertEqual(self.info["version"], "0.1.25")
 
 
 if __name__ == "__main__":

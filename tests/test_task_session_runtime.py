@@ -662,7 +662,8 @@ class TaskSessionRuntimeTests(unittest.TestCase):
         try:
             reply = runtime.handle_request(request("status"))
             self.assertEqual(reply["target_policies"], [{
-                "target_app_id": "blender", "minimum_output_count": 2,
+                "target_app_id": "blender", "action_ids": ["toggle_xray"],
+                "minimum_output_count": 2,
                 "maximum_output_count": 4, "output_profiles": ["high", "ultra"],
                 "output_lease_required": False, "output_lease_ready": True,
                 "output_lease_error": None, "available_output_count": None,
@@ -1235,7 +1236,7 @@ class TaskSessionRuntimeTests(unittest.TestCase):
         try:
             info = host.load("task_session_runtime")
             state = host.refresh("task_session_runtime")
-            self.assertEqual(info["version"], "0.1.22")
+            self.assertEqual(info["version"], "0.1.25")
             self.assertFalse(state["backend_available"])
             self.assertEqual(state["target_count"], 0)
             self.assertEqual(state["lease_acquisition"], "fail_closed")

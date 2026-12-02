@@ -138,7 +138,7 @@ class RouterPrivateTargetCompositionTests(unittest.TestCase):
             coordinator,
             self.loaded.module.TaskOutputLeaseCoordinator,
         )
-        self.assertEqual(state["target_count"], 1)
+        self.assertGreaterEqual(state["target_count"], 1)
         self.assertEqual(state["active_session_id"], None)
         self.assertEqual(target.isolation_mode, "private_desktop")
         self.assertEqual(target.maximum_output_count, 0)

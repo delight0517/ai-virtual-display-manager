@@ -8,7 +8,31 @@ This repository is publicly available under the MIT License at https://github.co
 
 The build candidate is VDM 0.1.104 with `manager_cli` 0.1.21. This project currently targets Windows only. Review [COMPATIBILITY.md](COMPATIBILITY.md) for the exact tested environment and known gaps. Third-party component terms for redistributed build outputs are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). VDM is released under the MIT License. See [LICENSE](LICENSE). Bundled third-party components retain their own terms, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-VDM's task runner currently uses a fixed target allowlist. It is not a generic launcher for arbitrary AI applications. A virtual monitor is a presentation surface, not a security boundary or a second operating-system session. The driver must be installed separately by the user from its upstream source and Windows/UAC prompts remain user controlled.
+VDM's task runner currently uses an attested target allowlist, including isolated private-desktop support for **Creative Lab** tools (**Blender 5.2.5 LTS**, **Blender 5.0.1**, and **Adobe Substance 3D Painter**) so Windows AI agents can launch, script (`exec_python`), control UI/viewports, and capture screenshots without affecting your physical display or live user preferences. A virtual monitor or private desktop is a presentation/isolation surface, not a security boundary. The optional MTT VDD driver must be installed separately by the user from its upstream source and Windows/UAC prompts remain user controlled.
+
+## AI Agent Quickstart (Windows — Codex, Antigravity, Claude Code)
+
+VDM ships a cross-platform MCP server at [`mcp/vdm-mcp.py`](mcp/vdm-mcp.py) (`vdm-local`, 14 tools) and an agent skill at [`skills/vdm-creative-lab/SKILL.md`](skills/vdm-creative-lab/SKILL.md).
+
+1. **Start VDM background service** (from release/install directory or source):
+   ```powershell
+   .\AI Virtual Display Manager.exe
+   ```
+   Verify pipe readiness with `.\vdmctl.exe task status`.
+2. **Register the MCP server** in your agent client (e.g. `%USERPROFILE%\.codex\config.toml`):
+   ```toml
+   [mcp_servers.vdm_local]
+   command = "python"
+   args = ["C:\\path\\to\\ai-virtual-display-manager\\mcp\\vdm-mcp.py"]
+   tool_timeout_sec = 150.0
+   ```
+3. **Use Creative Lab targets** (`blender_5_2_5`, `blender_5_0`, `substance_painter`):
+   - `vdm_task_start(target="blender_5_2_5", confirmed=True, launch_options={"width": 1440, "height": 900})`
+   - `vdm_lab_exec(session_id=..., owner_id=..., code="import bpy; result = bpy.app.version_string")`
+   - `vdm_lab_input(session_id=..., owner_id=..., action="click", params={"x": 120, "y": 140})`
+   - `vdm_task_observe(session_id=..., owner_id=..., mode="app_native", save_path="C:\\temp\\shot.png")`
+   - `vdm_task_stop(session_id=..., owner_id=...)`
+   - Optional custom executable overrides: `VDM_BLENDER_5_2_5_PATH`, `VDM_BLENDER_5_0_PATH`, `VDM_SUBSTANCE_PAINTER_PATH`. See [`docs/VDM_CREATIVE_LAB.md`](docs/VDM_CREATIVE_LAB.md) for full details.
 ## Continuous integration
 
 A Windows GitHub Actions workflow runs the unit suite and builds both the app and operator CLI on pushes and pull requests. The latest main-branch run passed; see [GitHub Actions](https://github.com/delight0517/ai-virtual-display-manager/actions).

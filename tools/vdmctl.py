@@ -12,16 +12,50 @@ from pathlib import Path
 PIPE_PATH = r"\\.\pipe\AIVDM_ManagerControl.v1"
 CONTROL_PIPE_PATH = r"\\.\pipe\AIVDM_TaskControl.v1"
 UI_CONTROL_PIPE_PATH = r"\\.\pipe\AIVDM_UiControl.v1"
-TASK_CONTROL_COMMANDS = frozenset({"task.status", "task.stop"})
+TASK_CONTROL_COMMANDS = frozenset({"task.status", "task.stop", "task.act"})
 UI_CONTROL_COMMANDS = frozenset({"ui.status", "ui.show", "ui.hide", "ui.stop"})
-OPERATOR_PIPE_WAIT_TIMEOUT_MS = 8_000
+OPERATOR_PIPE_WAIT_TIMEOUT_MS = 3_500
 CONTROL_PIPE_WAIT_TIMEOUT_MS = 2_000
-MAX_REQUEST_BYTES = 16_384
+READ_ONLY_RESPONSE_TIMEOUT_MS = 8_000
+MAX_REQUEST_BYTES = 262_144
 MAX_REPLY_BYTES = 6 * 1024 * 1024
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 OPEN_EXISTING = 3
+READ_ONLY_COMMANDS = frozenset({
+    "status", "logs", "screens", "windows", "stardesk.status",
+    "task.status", "ui.status", "outputs.preview", "outputs.return_preview",
+})
+LAB_START_TARGETS = frozenset({"blender_5_2_5", "blender_5_0", "substance_painter"})
+
+
+def response_timeout_ms(command, arguments):
+    """Stay within the calling MCP tool's budget without clipping longer task work."""
+    if command in READ_ONLY_COMMANDS:
+        return READ_ONLY_RESPONSE_TIMEOUT_MS
+    if command == "task.start":
+        return 100_000 if arguments.get("target_app_id") in LAB_START_TARGETS else 25_000
+    if command == "task.observe":
+        return 40_000
+    if command == "task.stop":
+        return 30_000
+    if command == "task.act":
+        if arguments.get("action_id") == "exec_python":
+            params = arguments.get("params")
+            seconds = 45
+            if isinstance(params, dict):
+                requested = params.get("timeout_seconds")
+                if (isinstance(requested, (int, float)) and not isinstance(requested, bool)
+                        and 1 <= requested <= 120):
+                    seconds = int(requested)
+            return max(80_000, min(130_000, (seconds + 15) * 1000))
+        return 40_000
+    if command.startswith("outputs."):
+        return 16_000
+    if command.startswith("ui."):
+        return 10_000
+    return 10_000
 
 
 def send_request(command, arguments, *, timeout_ms=2_000, api=None, pipe_path=None):
@@ -40,8 +74,15 @@ def send_request(command, arguments, *, timeout_ms=2_000, api=None, pipe_path=No
     api.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong,
                              ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
     api.ReadFile.restype = ctypes.c_int
+    if hasattr(api, "PeekNamedPipe"):
+        api.PeekNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong,
+                                      ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                      ctypes.POINTER(ctypes.c_ulong)]
+        api.PeekNamedPipe.restype = ctypes.c_int
     api.CloseHandle.argtypes = [ctypes.c_void_p]
-    deadline = time.monotonic() + max(0, timeout_ms) / 1000
+
+    wait_ms = max(0, timeout_ms)
+    deadline = time.monotonic() + wait_ms / 1000
     ready = False
     while time.monotonic() <= deadline:
         remaining_ms = max(1, min(100, int((deadline - time.monotonic()) * 1000)))
@@ -53,7 +94,10 @@ def send_request(command, arguments, *, timeout_ms=2_000, api=None, pipe_path=No
             break
         time.sleep(0.01)
     if not ready:
-        raise OSError(ctypes.get_last_error(), "VDM operator pipe is unavailable")
+        error = ctypes.get_last_error()
+        raise TimeoutError(
+            f"VDM operator pipe unavailable after {wait_ms / 1000:g}s (Win32 error {error})")
+
     handle = api.CreateFileW(pipe_path, GENERIC_READ | GENERIC_WRITE, 0, None,
                              OPEN_EXISTING, 0, None)
     if handle in (None, INVALID_HANDLE_VALUE):
@@ -72,12 +116,37 @@ def send_request(command, arguments, *, timeout_ms=2_000, api=None, pipe_path=No
             raise OSError(ctypes.get_last_error(), "Could not send the VDM operator request")
         if written.value != len(encoded):
             raise OSError("VDM operator request was not fully written")
+
+        response_budget_ms = response_timeout_ms(command, arguments)
+        response_deadline = time.monotonic() + response_budget_ms / 1000
         data = bytearray()
         while len(data) <= MAX_REPLY_BYTES:
-            chunk = ctypes.create_string_buffer(64 * 1024)
+            if hasattr(api, "PeekNamedPipe"):
+                available = ctypes.c_ulong()
+                if not api.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                    error = ctypes.get_last_error()
+                    if error in {109, 232, 233}:  # broken, empty or disconnected pipe
+                        break
+                    raise OSError(error, "Could not inspect the VDM operator response pipe")
+                if not available.value:
+                    if time.monotonic() >= response_deadline:
+                        raise TimeoutError(
+                            f"VDM operator response timed out after {response_budget_ms / 1000:g}s; "
+                            "command outcome may be unknown")
+                    time.sleep(0.01)
+                    continue
+                to_read = available.value
+            else:
+                to_read = 64 * 1024
+
+            remaining_bytes = MAX_REPLY_BYTES + 1 - len(data)
+            chunk = ctypes.create_string_buffer(min(64 * 1024, to_read, remaining_bytes))
             read = ctypes.c_ulong()
             if not api.ReadFile(handle, chunk, len(chunk), ctypes.byref(read), None):
-                raise OSError(ctypes.get_last_error(), "Could not read the VDM operator response")
+                error = ctypes.get_last_error()
+                if error in {109, 232, 233}:  # pipe closed between peek and read
+                    break
+                raise OSError(error, "Could not read the VDM operator response")
             if not read.value:
                 break
             data.extend(chunk.raw[:read.value])
@@ -105,7 +174,7 @@ def pipe_for_command(command):
 
 
 def pipe_wait_timeout_ms(command):
-    """Give general queries time to wait behind a slow operator request."""
+    """Fail promptly when the manager pipe is missing or occupied."""
     if command in TASK_CONTROL_COMMANDS or command in UI_CONTROL_COMMANDS:
         return CONTROL_PIPE_WAIT_TIMEOUT_MS
     return OPERATOR_PIPE_WAIT_TIMEOUT_MS
@@ -145,21 +214,45 @@ def build_parser():
     task_status = task_sub.add_parser("status", help="Read task target and lease readiness")
     task_status.add_argument("--owner", help="Stable AI/chat owner ID")
     start = task_sub.add_parser("start", help="Start an attested app on a private desktop")
-    start.add_argument("--target", choices=("only_chat_qa", "pomodoro", "ai_account_router_qa"),
-                       default="only_chat_qa")
+    start.add_argument("--target", choices=(
+        "only_chat_qa", "pomodoro", "ai_account_router_qa",
+        "focusfense", "35_closer_timer", "secom_career_desk",
+        "enderman_qa_workbench", "3f_browser", "ue_asset_atlas_desktop",
+        "blender_5_2_5", "blender_5_0", "substance_painter"),
+        default="only_chat_qa")
     start.add_argument("--owner", help="Stable AI/chat owner ID; requires an isolated app profile")
     start.add_argument("--outputs", type=int, choices=(0,), default=0,
                        help="Private workspace never attaches host VDD outputs (always0)")
     start.add_argument("--profile", choices=("private",), default="private")
+    start.add_argument("--launch-options-json", dest="launch_options_json",
+                       help="Optional JSON object string with creative lab launch options")
     start.add_argument("--confirm", action="store_true", required=True,
                        help="Explicitly authorize this isolated QA session start")
     observe = task_sub.add_parser("observe", help="Observe a manager-owned task session")
     observe.add_argument("--session", required=True)
     observe.add_argument("--owner", help="Owner ID used to start this session")
+    observe.add_argument("--options-json", dest="options_json",
+                         help="Optional JSON object string with observation options")
+    act = task_sub.add_parser("act", help="Invoke an attested semantic action on a task session")
+    act.add_argument("--session", required=True)
+    act.add_argument("--action", dest="action_id", required=True)
+    act.add_argument("--owner", help="Owner ID used to start this session")
+    act_params = act.add_mutually_exclusive_group()
+    act_params.add_argument("--params-json", dest="params_json",
+                            help="Optional JSON object string with action parameters")
+    act_params.add_argument("--params-stdin", dest="params_stdin", action="store_true",
+                            help="Read action parameters JSON object from stdin")
     stop = task_sub.add_parser("stop", help="Stop a task session and verify cleanup")
     stop.add_argument("--session", required=True)
     stop.add_argument("--owner", help="Owner ID used to start this session")
     return parser
+
+
+def _parse_json_object(raw_text):
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object")
+    return parsed
 
 
 def main(argv=None):
@@ -184,6 +277,18 @@ def main(argv=None):
                            "profile": args.profile}
                 if args.target != "only_chat_qa":
                     payload["target_app_id"] = args.target
+                if args.launch_options_json is not None:
+                    payload["launch_options"] = _parse_json_object(args.launch_options_json)
+            elif args.action == "observe":
+                payload = {"session_id": args.session}
+                if args.options_json is not None:
+                    payload["options"] = _parse_json_object(args.options_json)
+            elif args.action == "act":
+                payload = {"session_id": args.session, "action_id": args.action_id}
+                if args.params_json is not None:
+                    payload["params"] = _parse_json_object(args.params_json)
+                elif args.params_stdin:
+                    payload["params"] = _parse_json_object(sys.stdin.read())
             else:
                 payload = {"session_id": args.session}
         elif args.action == "preview":
@@ -198,13 +303,16 @@ def main(argv=None):
             payload["owner_id"] = args.owner
         response = send_request(command, payload,
                                 timeout_ms=pipe_wait_timeout_ms(command))
-        print(json.dumps(response, ensure_ascii=False, indent=2))
+        # JSON bytes must be UTF-8 compatible even with Windows legacy stdout.
+        # Escapes preserve every title/diagnostic character after JSON decoding.
+        print(json.dumps(response, ensure_ascii=True, indent=2))
         return 0 if response.get("ok") else 1
     except Exception as exc:
         print(json.dumps({"ok": False, "error_code": type(exc).__name__,
-                          "message": str(exc)[:300]}, ensure_ascii=False), file=sys.stderr)
+                          "message": str(exc)[:300]}, ensure_ascii=True), file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

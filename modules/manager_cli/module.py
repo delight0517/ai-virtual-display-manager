@@ -26,12 +26,18 @@ API_VERSION = 1
 MODULE_ID = "manager_cli"
 VERSION = "0.1.21"
 SAFE_RUNTIME_ERROR_CODES = frozenset({"PHYSICAL_PRIMARY_UNVERIFIED"})
+ALLOWED_TASK_TARGETS = frozenset({
+    "only_chat_qa", "pomodoro", "ai_account_router_qa",
+    "focusfense", "35_closer_timer", "secom_career_desk",
+    "enderman_qa_workbench", "3f_browser", "ue_asset_atlas_desktop",
+    "blender_5_2_5", "blender_5_0", "substance_painter",
+})
 ACTIONS = ("status",)
 PIPE_PATH = r"\\.\pipe\AIVDM_ManagerControl.v1"
 CONTROL_PIPE_PATH = r"\\.\pipe\AIVDM_TaskControl.v1"
 UI_CONTROL_PIPE_PATH = r"\\.\pipe\AIVDM_UiControl.v1"
 PROTOCOL_VERSION = 1
-MAX_REQUEST_BYTES = 16_384
+MAX_REQUEST_BYTES = 262_144
 MAX_REPLY_BYTES = 6 * 1024 * 1024
 MAX_VDD_SETTINGS_BYTES = 262_144
 MAX_REQUESTS_PER_MINUTE = 120
@@ -64,8 +70,9 @@ PROFILE_NAMES = {"balanced": "1080p · 60 Hz", "high": "1440p · 60 Hz",
 PLAN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 REQUEST_COMMANDS = frozenset({"status", "logs", "outputs.preview", "outputs.apply",
                               "outputs.return_preview", "outputs.return", "task.status",
-                              "task.start", "task.observe", "task.stop", "screens", "windows",
-                              "ui.show", "ui.hide", "ui.stop", "ui.status", "stardesk.status"})
+                              "task.start", "task.observe", "task.act", "task.stop",
+                              "screens", "windows", "ui.show", "ui.hide", "ui.stop",
+                              "ui.status", "stardesk.status"})
 SCREEN_FIELDS = ("display_name", "target_name", "x", "y", "width", "height",
                  "refresh_rate", "attached", "verified", "topology_verified", "virtual",
                  "primary", "cloned", "mirroring_driver", "monitor_identity_verified")
@@ -371,7 +378,7 @@ class ManagerCliModule:
         )
 
     def _handle_control_request(self, request):
-        if not isinstance(request, dict) or request.get("command") not in {"task.status", "task.stop"}:
+        if not isinstance(request, dict) or request.get("command") not in {"task.status", "task.stop", "task.act"}:
             return self._reply(request.get("request_id") if isinstance(request, dict) else None,
                                False, error_code="CONTROL_COMMAND_UNSUPPORTED")
         return self._handle_request(request)
@@ -586,8 +593,6 @@ class ManagerCliModule:
         at = record.get("at")
         if not isinstance(error, str) or len(error) > 4096:
             return {"state": "unavailable", "error_code": "STARTUP_LOG_INVALID"}
-        # Older VDM builds persisted "Type: message". Accept that format for
-        # compatibility, but return only the validated exception class name.
         error_type = error.split(":", 1)[0] if ":" in error else error
         if (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", error_type)
                 or type(at) not in (int, float) or not 0 <= at <= 9_999_999_999):
@@ -823,13 +828,22 @@ class ManagerCliModule:
             action = command.removeprefix("task.")
             expected = {"status": set(),
                         "start": {"confirmed", "output_count", "profile"},
-                        "observe": {"session_id"}, "stop": {"session_id"}}
-            fields = set(args) - {"owner_id"} - ({"target_app_id"} if action == "start" else set())
+                        "observe": {"session_id"},
+                        "act": {"session_id", "action_id"},
+                        "stop": {"session_id"}}
+            optional = {"start": {"launch_options"},
+                        "observe": {"options"},
+                        "act": {"params"}}
+            allowed_optional = optional.get(action, set())
+            fields = (set(args) - {"owner_id"} - allowed_optional
+                      - ({"target_app_id"} if action == "start" else set()))
             if action not in expected or fields != expected[action]:
                 raise ValueError("ARGUMENT_INVALID")
+            for opt_key in allowed_optional:
+                if opt_key in args and not isinstance(args[opt_key], dict):
+                    raise ValueError("ARGUMENT_INVALID")
             target_app_id = args.get("target_app_id", "only_chat_qa")
-            if action == "start" and target_app_id not in {
-                    "only_chat_qa", "pomodoro", "ai_account_router_qa"}:
+            if action == "start" and target_app_id not in ALLOWED_TASK_TARGETS:
                 raise ValueError("ARGUMENT_INVALID")
             if action == "start" and args.get("confirmed") is not True:
                 raise ValueError("CONFIRMATION_REQUIRED")
@@ -838,9 +852,15 @@ class ManagerCliModule:
                     or args.get("profile") != "private"):
                 raise ValueError("OUTPUT_REQUEST_INVALID")
             session_id = args.get("session_id")
-            if action in {"observe", "stop"} and (not isinstance(session_id, str)
+            if action in {"observe", "act", "stop"} and (not isinstance(session_id, str)
                     or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", session_id, re.I)):
                 raise ValueError("SESSION_ID_INVALID")
+            action_id = args.get("action_id")
+            if action == "act":
+                if not isinstance(action_id, str) or not re.fullmatch(
+                        r"[a-z][a-z0-9_.-]{1,63}", action_id.strip()):
+                    raise ValueError("ARGUMENT_INVALID")
+                action_id = action_id.strip()
             request = {"protocol_version": 2, "request_id": str(uuid.uuid4()),
                        "action": action}
             if "owner_id" in args:
@@ -852,8 +872,18 @@ class ManagerCliModule:
                 request.update(target_app_id=target_app_id, confirmed=True,
                                output_request={"output_count": args["output_count"],
                                                "profile": args["profile"]})
-            elif action in {"observe", "stop"}:
+                if "launch_options" in args:
+                    request["launch_options"] = args["launch_options"]
+            elif action == "observe":
                 request["session_id"] = session_id
+                if "options" in args:
+                    request["options"] = args["options"]
+            elif action == "stop":
+                request["session_id"] = session_id
+            elif action == "act":
+                request.update(session_id=session_id, action_id=action_id)
+                if "params" in args:
+                    request["params"] = args["params"]
             result = self._task_action(action, request)
             if not isinstance(result, dict):
                 raise ValueError("TASK_RUNTIME_RESPONSE_INVALID")
@@ -1060,5 +1090,3 @@ class ManagerCliModule:
 
 def create(_context=None):
     return ManagerCliModule()
-
-

@@ -148,7 +148,7 @@ class ManagerCliTests(unittest.TestCase):
         self.assertTrue(self.server.ready)
         self.assertEqual(self.module._server.kwargs["pipe_path"], r"\\.\pipe\AIVDM_ManagerControl.v1")
         self.assertEqual(self.module._control_server.kwargs["pipe_path"], r"\\.\pipe\AIVDM_TaskControl.v1")
-        self.assertEqual(self.server.kwargs["max_request_bytes"], 16_384)
+        self.assertEqual(self.server.kwargs["max_request_bytes"], 262_144)
         self.assertTrue(self.server.kwargs["client_authenticator"](111))
         self.assertFalse(self.server.kwargs["client_authenticator"](222))
         self.assertIn("authenticated_handler", self.server.kwargs)
