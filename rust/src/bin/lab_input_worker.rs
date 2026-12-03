@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use vdm_native::json::{parse_json, to_json_compact, JsonValue};
 use vdm_native::win32::{
-    from_wide_buf, AttachThreadInput, ChildWindowFromPointEx, ClientToScreen, EnumChildWindows,
-    EnumWindows, GetClassNameW, GetCurrentThreadId, GetDlgCtrlID, GetKeyboardState,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    MapVirtualKeyW, PostMessageW, ScreenToClient, SendMessageTimeoutW, SetKeyboardState,
-    SetWindowPos, ShowWindow, VkKeyScanW, CWP_SKIPINVISIBLE, HWND, MAPVK_VK_TO_VSC, MK_LBUTTON,
-    MK_MBUTTON, MK_RBUTTON, POINT, RECT, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_RESTORE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    from_wide_buf, AttachThreadInput, ChildWindowFromPointEx, ClientToScreen, CloseDesktop,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetCurrentThreadId, GetDlgCtrlID,
+    GetKeyboardState, GetThreadDesktop, GetUserObjectInformationW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MapVirtualKeyW, OpenInputDesktop,
+    PostMessageW, ScreenToClient, SetKeyboardState, SetWindowPos, ShowWindow, VkKeyScanW,
+    CWP_SKIPINVISIBLE, DESKTOP_READOBJECTS, HANDLE, HWND, MAPVK_VK_TO_VSC, MK_LBUTTON, MK_MBUTTON,
+    MK_RBUTTON, POINT, RECT, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, UOI_NAME, WM_CHAR,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 const CWP_SKIPTRANSPARENT: u32 = 0x0004;
@@ -314,11 +315,76 @@ unsafe extern "system" fn enum_children_cb(child: HWND, lparam: isize) -> i32 {
     1
 }
 
+fn desktop_name(h: HANDLE) -> Option<String> {
+    if h.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            h,
+            UOI_NAME,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            (buf.len() * 2) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let u16_len = ((needed as usize) / 2).min(buf.len());
+    let name = from_wide_buf(&buf, u16_len).trim_end_matches('\0').to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn ensure_isolated_desktop(
+    action: &str,
+    spec: &BTreeMap<String, JsonValue>,
+) -> Result<(), BTreeMap<String, JsonValue>> {
+    if spec
+        .get("allow_input_desktop")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let thread_desk = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let input_desk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if !input_desk.is_null() {
+        let t_name = desktop_name(thread_desk);
+        let i_name = desktop_name(input_desk);
+        unsafe { CloseDesktop(input_desk) };
+        if let (Some(tn), Some(iname)) = (t_name, i_name) {
+            if tn.eq_ignore_ascii_case(&iname) {
+                return Err(err_report(
+                    action,
+                    "INPUT_DESKTOP_CONFLICT",
+                    "Refusing to send input on the active physical input desktop",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute_spec(spec_val: &JsonValue) -> BTreeMap<String, JsonValue> {
     let Some(spec) = spec_val.as_object() else {
         return err_report("unknown", "INVALID_SPEC", "Spec must be a JSON object");
     };
     let action = spec.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(
+        action,
+        "resize_window" | "click" | "drag" | "scroll" | "key" | "type_text"
+    ) {
+        if let Err(e) = ensure_isolated_desktop(action, spec) {
+            return e;
+        }
+    }
 
     match action {
         "list_windows" => {
@@ -459,16 +525,7 @@ fn execute_spec(spec_val: &JsonValue) -> BTreeMap<String, JsonValue> {
             let lparam = make_lparam(t_cx, t_cy);
 
             apply_modifiers_and_send(target_hwnd, &modifiers, || unsafe {
-                let mut res: usize = 0;
-                SendMessageTimeoutW(
-                    target_hwnd,
-                    WM_MOUSEMOVE,
-                    0,
-                    lparam,
-                    SMTO_ABORTIFHUNG,
-                    1000,
-                    &mut res,
-                );
+                PostMessageW(target_hwnd, WM_MOUSEMOVE, 0, lparam);
                 PostMessageW(target_hwnd, down_msg, mk_flag, lparam);
                 thread::sleep(Duration::from_millis(18));
                 PostMessageW(target_hwnd, up_msg, 0, lparam);

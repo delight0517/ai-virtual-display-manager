@@ -156,8 +156,54 @@ def _win32():
     u.MapVirtualKeyW.restype = wintypes.UINT
     u.VkKeyScanW.argtypes = [wintypes.WCHAR]
     u.VkKeyScanW.restype = ctypes.c_short
+    u.GetThreadDesktop.argtypes = [wintypes.DWORD]
+    u.GetThreadDesktop.restype = wintypes.HANDLE
+    u.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    u.OpenInputDesktop.restype = wintypes.HANDLE
+    u.CloseDesktop.argtypes = [wintypes.HANDLE]
+    u.CloseDesktop.restype = wintypes.BOOL
+    u.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    u.GetUserObjectInformationW.restype = wintypes.BOOL
     k.GetCurrentThreadId.restype = wintypes.DWORD
     return u, k
+
+
+def _desktop_name(u, handle) -> str | None:
+    if not handle:
+        return None
+    buf = ctypes.create_unicode_buffer(128)
+    needed = wintypes.DWORD(0)
+    if not u.GetUserObjectInformationW(handle, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+        return None
+    name = buf.value.strip("\x00")
+    return name or None
+
+
+def _ensure_isolated_desktop(u, k, action: str, spec: dict) -> dict | None:
+    if spec.get("allow_input_desktop") is True:
+        return None
+    thread_desk = u.GetThreadDesktop(k.GetCurrentThreadId())
+    input_desk = u.OpenInputDesktop(0, False, 0x0001)
+    if input_desk:
+        try:
+            t_name = _desktop_name(u, thread_desk)
+            i_name = _desktop_name(u, input_desk)
+        finally:
+            u.CloseDesktop(input_desk)
+        if t_name and i_name and t_name.lower() == i_name.lower():
+            return {
+                "performed": False,
+                "action": action,
+                "error_code": "INPUT_DESKTOP_CONFLICT",
+                "message": "Refusing to send input on the active physical input desktop",
+            }
+    return None
 
 
 def _make_lparam(x: int, y: int) -> int:
@@ -354,6 +400,11 @@ def execute_spec(spec: dict) -> dict:
             "controls": controls,
             "rect": _window_rect(u, hwnd),
         }
+
+    if action in {"resize_window", "click", "drag", "scroll", "key", "type_text"}:
+        conflict = _ensure_isolated_desktop(u, k, action, spec)
+        if conflict is not None:
+            return conflict
 
     if action == "resize_window":
         w = max(320, min(3840, int(spec["width"])))

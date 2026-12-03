@@ -52,6 +52,8 @@ pub const SMTO_ABORTIFHUNG: UINT = 0x0002;
 pub const MAPVK_VK_TO_VSC: UINT = 0;
 pub const CWP_SKIPINVISIBLE: UINT = 0x0001;
 pub const CWP_SKIPDISABLED: UINT = 0x0002;
+pub const DESKTOP_READOBJECTS: DWORD = 0x0001;
+pub const UOI_NAME: i32 = 2;
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -149,6 +151,16 @@ extern "system" {
     pub fn VkKeyScanW(ch: u16) -> i16;
     pub fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
     pub fn EnumChildWindows(hWndParent: HWND, lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
+    pub fn GetThreadDesktop(dwThreadId: DWORD) -> HANDLE;
+    pub fn OpenInputDesktop(dwFlags: DWORD, fInherit: BOOL, dwDesiredAccess: DWORD) -> HANDLE;
+    pub fn CloseDesktop(hDesktop: HANDLE) -> BOOL;
+    pub fn GetUserObjectInformationW(
+        hObj: HANDLE,
+        nIndex: i32,
+        pvInfo: *mut c_void,
+        nLength: DWORD,
+        lpnLengthNeeded: *mut DWORD,
+    ) -> BOOL;
 }
 
 #[link(name = "bcrypt")]
